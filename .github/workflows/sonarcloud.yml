@@ -1,0 +1,137 @@
+name: SonarCloud
+
+on:
+  pull_request:
+    branches:
+      - development
+      - main
+  push:
+    branches:
+      - development
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    name: Analyze backend and report coverage
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION }}
+      SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+
+    steps:
+      - name: Check out source with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check SonarCloud configuration
+        id: sonar
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if ($env:IS_FORK_PR -eq 'true') {
+            'SonarCloud upload skipped for a pull request from a fork.' >> $env:GITHUB_STEP_SUMMARY
+            'status=fork' >> $env:GITHUB_OUTPUT
+          } elseif (!$env:SONAR_TOKEN -or !$env:SONAR_ORGANIZATION -or !$env:SONAR_PROJECT_KEY) {
+            Write-Output '::warning::Configure the SONAR_TOKEN secret and the SONAR_ORGANIZATION and SONAR_PROJECT_KEY variables to publish the analysis.'
+            'status=missing' >> $env:GITHUB_OUTPUT
+          } else {
+            'status=ready' >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Set up .NET 8
+        id: dotnet
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Select the .NET 8 SDK
+        env:
+          SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
+        run: dotnet new globaljson --sdk-version $env:SDK_VERSION
+
+      - name: Set up Java 21
+        if: steps.sonar.outputs.status == 'ready'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install SonarScanner for .NET
+        if: steps.sonar.outputs.status == 'ready'
+        run: dotnet tool install dotnet-sonarscanner --version 11.1.0 --tool-path "$env:RUNNER_TEMP/sonarscanner"
+
+      - name: Begin SonarCloud analysis
+        if: steps.sonar.outputs.status == 'ready'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          $revision = git rev-parse HEAD
+          & "$env:RUNNER_TEMP/sonarscanner/dotnet-sonarscanner.exe" begin `
+            "/k:$env:SONAR_PROJECT_KEY" `
+            "/o:$env:SONAR_ORGANIZATION" `
+            "/d:sonar.host.url=https://sonarcloud.io" `
+            "/d:sonar.token=$env:SONAR_TOKEN" `
+            "/d:sonar.scanner.skipJreProvisioning=true" `
+            "/d:sonar.scm.revision=$revision" `
+            "/d:sonar.cs.opencover.reportsPaths=**/TestResults/**/coverage.opencover.xml"
+
+      - name: Build backend
+        run: dotnet build Dsw2025Tpi.sln --configuration Release --no-incremental
+
+      - name: Run TP4 tests and collect OpenCover
+        run: |
+          $adminPassword = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
+          $jwtKey = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+          Write-Output "::add-mask::$adminPassword"
+          Write-Output "::add-mask::$jwtKey"
+          $env:ICS_TEST_ADMIN_PASSWORD = $adminPassword
+          $env:ICS_TEST_JWT_KEY = $jwtKey
+          dotnet test Dsw2025Tpi.sln --configuration Release --no-build --no-restore `
+            --collect 'XPlat Code Coverage' -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover
+
+      - name: Verify OpenCover reports
+        run: |
+          $revision = git rev-parse HEAD
+          "OpenCover reports for commit $revision" >> $env:GITHUB_STEP_SUMMARY
+          '' >> $env:GITHUB_STEP_SUMMARY
+          foreach ($project in @('Dsw2025Tpi.UnitTests', 'Dsw2025Tpi.IntegrationTests')) {
+            $reports = @(Get-ChildItem "tests/$project/TestResults" -Recurse -File -Filter coverage.opencover.xml)
+            if ($reports.Count -ne 1) {
+              throw "Expected one OpenCover report for $project and found $($reports.Count)."
+            }
+            [xml]$coverage = Get-Content -LiteralPath $reports[0].FullName -Raw
+            if (!$coverage.CoverageSession.Summary) {
+              throw "Invalid OpenCover report for $project."
+            }
+            $reportPath = Resolve-Path -LiteralPath $reports[0].FullName -Relative
+            Write-Output $reportPath
+            "- $reportPath" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload OpenCover reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencover
+          path: tests/**/TestResults/**/coverage.opencover.xml
+          if-no-files-found: error
+
+      - name: End SonarCloud analysis
+        if: steps.sonar.outputs.status == 'ready'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          & "$env:RUNNER_TEMP/sonarscanner/dotnet-sonarscanner.exe" end "/d:sonar.token=$env:SONAR_TOKEN"
+
+      - name: Report missing SonarCloud configuration
+        if: steps.sonar.outputs.status == 'missing'
+        run: throw 'OpenCover reports were generated. Configure the SonarCloud secret and variables, then rerun this workflow to publish them.'

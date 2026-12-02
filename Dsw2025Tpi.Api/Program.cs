@@ -12,7 +12,9 @@ using System.Text;
 
 namespace Dsw2025Tpi.Api;
 
+#pragma warning disable RCS1102 // WebApplicationFactory<Program> requires a non-static entry-point type.
 public class Program
+#pragma warning restore RCS1102
 {
     public static void Main(string[] args)
     {
